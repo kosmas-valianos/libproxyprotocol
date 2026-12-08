@@ -105,7 +105,8 @@ int main(void)
     }
     else
     {
-        printf("%d bytes PROXY protocol header: %s %s %hu %hu\n",
+        /* %.108s: an AF_UNIX address can fill all 108 bytes without a NUL */
+        printf("%d bytes PROXY protocol header: %.108s %.108s %hu %hu\n",
             rc,
             pp_info_out.src_addr, pp_info_out.dst_addr,
             pp_info_out.src_port, pp_info_out.dst_port);
@@ -178,7 +179,7 @@ int main(void)
                "\tSSL sig_scheme: %s\n"
                "\tSSL CN: %.*s\n"
                "\tSSL client_cert: %s\n"
-               "\t%s %s %hu %hu\n",
+               "\t%.108s %.108s %hu %hu\n",
             rc, linkid,
             /* In case CRC32c is wrong then rc < 0 => pp_strerror(rc) at previous block will print the error */
             pp_info_out.pp2_info.crc32c == 1 ? "verified" : "not present",

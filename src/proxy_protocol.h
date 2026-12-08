@@ -80,7 +80,7 @@ typedef struct
 
 typedef struct
 {
-    uint8_t local;  /* 1: LOCAL 0: PROXY */
+    uint8_t local;  /* 1: LOCAL 0: PROXY. Creation honours it for any address family */
     /*
      * In creation
      *      > 1: The power of 2 in which the header will be aligned using a NOOP TLV.
@@ -122,6 +122,12 @@ typedef struct
 {
     uint8_t      address_family;
     uint8_t      transport_protocol;
+    /*
+     * ADDR_FAMILY_INET, ADDR_FAMILY_INET6: NUL terminated strings
+     * ADDR_FAMILY_UNIX: the 108 raw bytes from the wire, like sun_path. A path that fills
+     *                   all 108 bytes has NO terminating NUL: print with %.108s, copy with
+     *                   memcpy() of sizeof(src_addr), never strlen()/strcpy()
+     */
     char         src_addr[108];
     char         dst_addr[108];
     uint16_t     src_port;
@@ -135,7 +141,8 @@ typedef struct
  * pp_info          Pointer to a pp_info_t structure to be used in pp_create_hdr()
  * length           The length of the TLV's value in case it is not a US-ASCII value
  * $value_param(s)  The value(s) of the specified TLV
- * return           1: success 0: failure
+ * return           1: success 0: failure (also for a US-ASCII value with a non-printable byte, an empty
+ *                  AWS VPCE ID, or pp_info_add_ssl() with pp2_ssl_info.ssl set and no version)
  */
 uint8_t pp_info_add_alpn(pp_info_t *pp_info, uint16_t length, const uint8_t *alpn);
 uint8_t pp_info_add_authority(pp_info_t *pp_info, uint16_t length, const uint8_t *host_name);
@@ -150,7 +157,11 @@ uint8_t pp_info_add_azure_linkid(pp_info_t *pp_info, uint32_t linkid);
  * pp_info  Pointer to a pp_info_t structure used in pp_parse()
  * length   Pointer to a uint16_t where the TLV's value length will be set
  * return   Pointer to a buffer holding the TLV's value if found else NULL.
- *          In case of US-ASCII value the buffer is NULL terminated.
+ *          Every value is followed by a NUL byte that length does not count, so it can be used
+ *          as a C string. US-ASCII values (SSL version, cipher, sig_alg, key_alg, group,
+ *          sig_scheme, netns, AWS VPCE ID) are printable, so strlen() equals length. Binary and
+ *          UTF8 values (ALPN, authority, unique ID, CN, client certificate) may contain NUL bytes:
+ *          use length for them.
  *          Numbers are as on the wire: CRC32C in network byte order, Azure LINKID in little-endian
  */
 const uint8_t *pp_info_get_alpn(const pp_info_t *pp_info, uint16_t *length);
@@ -197,11 +208,13 @@ uint8_t *pp2_create_healthcheck_hdr(uint16_t *pp2_hdr_len, int32_t *error);
  *
  * version:     1 Create a v1 PROXY protocol header
  *              2 Create a v2 PROXY protocol header
- * pp_info      Pointer to a filled pp_info_t structure whose information will be used for the creation of the PROXY protocol header
+ * pp_info      Pointer to a filled pp_info_t structure whose information will be used for the creation of the PROXY protocol header.
+ *              A pp_info_t filled by pp_parse_hdr() can be passed as is to create the header for the next hop
  * pp_hdr_len   Pointer to a uint16_t where the length of the create PROXY protocol header will be set
  * error        Pointer to a int32_t where the error value will be set
  *                  ERR_NULL No error occurred
  *                  < 0      Error occurred. Optionally, pp_strerror() with that value can be used to get a descriptive message
+ *                           -ERR_PP2_LENGTH: the v2 header would exceed 65535 bytes
  * return       Pointer to a heap allocated buffer containing the PROXY protocol header. Must be freed with free()
  */
 uint8_t *pp_create_hdr(uint8_t version, const pp_info_t *pp_info, uint16_t *pp_hdr_len, int32_t *error);
@@ -212,7 +225,10 @@ uint8_t *pp_create_hdr(uint8_t version, const pp_info_t *pp_info, uint16_t *pp_h
  * buffer_length    Buffer's length. Typically the bytes read from the read operation
  * pp_info          Pointer to a pp_info_t structure which will get filled with all the extracted information
  * return           >  0 Length of the PROXY protocol header
- *                  == 0 No PROXY protocol header found
+ *                  == 0 No PROXY protocol header found. Also returned when the buffer is too short to tell:
+ *                       fewer than 16 bytes that start with the v2 signature, or fewer than 8 bytes that
+ *                       start with "PROXY". A server that requires a header must read more and call again,
+ *                       or treat 0 as a failure
  *                  <  0 Error occurred. Optionally, pp_strerror() with that value can be used to get a descriptive message
  */
 int32_t pp_parse_hdr(const uint8_t *buffer, uint32_t buffer_length, pp_info_t *pp_info);

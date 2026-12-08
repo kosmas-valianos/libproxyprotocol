@@ -2,7 +2,7 @@
 An ANSI C library to **parse** and **create** [PROXY protocol](https://www.haproxy.org/download/3.4/doc/proxy-protocol.txt) v1 and v2 headers with support for **all TLVs** including the custom ones from AWS and Azure
 * Full coverage of the latest specification.
 * Easy addition of any TLV through API functions when creating v2 PROXY protocol headers.
-* Easy access of the values of the extracted v2 TLVs through API functions. Moreover, in case the v2 TLV values are US-ASCII string names, they are given as proper NULL terminated strings for easy usage.
+* Easy access of the values of the extracted v2 TLVs through API functions. Every TLV value is followed by a NUL byte, so the US-ASCII string names can be used directly as C strings.
 * Easy way through the API to request a specific alignment, CRC32C checksum when creating v2 PROXY protocol headers.
 * Easy way through an API function to create health check v2 PROXY protocol headers.
 * Socket free logic. Does not hook, manipulate, assume any networking. It merely works on buffers.
@@ -53,7 +53,8 @@ else if (rc < 0)
 }
 else
 {
-    printf("%d bytes PROXY protocol header: %s %s %hu %hu\n",
+    /* %.108s: an AF_UNIX address can fill all 108 bytes without a NUL */
+    printf("%d bytes PROXY protocol header: %.108s %.108s %hu %hu\n",
         rc,
         pp_info_out.src_addr, pp_info_out.dst_addr,
         pp_info_out.src_port, pp_info_out.dst_port);
@@ -138,7 +139,7 @@ else
             "\tSSL sig_alg: %s\n"
             "\tSSL key_alg: %s\n"
             "\tSSL CN: %.*s\n"
-            "%s %s %hu %hu\n",
+            "%.108s %.108s %hu %hu\n",
         rc, linkid,
         /* In case CRC32c is wrong then rc < 0 => pp_strerror(rc) at previous block will print the error */
         pp_info_out.pp2_info.crc32c == 1 ? "verified" : "not present",
