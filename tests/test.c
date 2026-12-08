@@ -246,6 +246,30 @@ uint8_t pp2_hdr_azure[] = {
             0x78, 0x56, 0x34, 0x12, /* LINKID 0x12345678 */
 };
 
+/* Two PP2_TYPE_CRC32C TLVs, both valid: each one used to cost a pass over the whole header */
+uint8_t pp_hdr_evil[] = {
+    /* v2 signature */
+    0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a,
+    0x20, 0x00,                                 /* version 2, command LOCAL; family UNSPEC */
+    0x00, 0x15,                                 /* 21 bytes follow */
+    0x03, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00,   /* CRC32C TLV, value 0 */
+    0x03, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00,   /* CRC32C TLV, value 0 */
+    0x04, 0x00, 0x04, 0x8b, 0xcc, 0x2a, 0x23    /* NOOP TLV; its value makes the header's CRC32C 0 */
+};
+
+/* Builds a v2 header from ver_cmd, fam and the bytes behind the length field and parses it */
+static int32_t parse_v2(uint8_t ver_cmd, uint8_t fam, const char *body, uint16_t body_len, pp_info_t *pp_info)
+{
+    uint8_t buffer[512];
+    memcpy(buffer, "\x0D\x0A\x0D\x0A\x00\x0D\x0A\x51\x55\x49\x54\x0A", 12);
+    buffer[12] = ver_cmd;
+    buffer[13] = fam;
+    buffer[14] = (uint8_t) (body_len >> 8);
+    buffer[15] = (uint8_t) body_len;
+    memcpy(buffer + 16, body, body_len);
+    return pp_parse_hdr(buffer, 16U + body_len, pp_info);
+}
+
 static uint8_t pp_add_tlvs(pp_info_t *pp_info, const test_tlv_t (*add_tlvs)[10])
 {
     uint8_t i;
@@ -1064,6 +1088,15 @@ int main(void)
                 { .type = PP2_TYPE_AZURE, .value_len = 4, .value = (const uint8_t*) &test_azure_linkid_le },
             },
         },
+        {
+            .name = "v2 PROXY protocol header: -ERR_PP2_TYPE_CRC32C (second CRC32C TLV)",
+            .raw_bytes_in = pp_hdr_evil,
+            .raw_bytes_in_length = sizeof(pp_hdr_evil),
+            .rc_expected = -ERR_PP2_TYPE_CRC32C,
+            .pp_info_out_expected = {
+                .pp2_info = { .local = 1, .crc32c = 1 }
+            },
+        },
     };
 
     /* Run tests */
@@ -1385,6 +1418,211 @@ int main(void)
             }
             pp_info_clear(&pp_info);
         }
+    }
+    printf("PASSED\n");
+
+    /* F2: a TLV of 65533+ bytes used to wrap a uint16_t and be dropped or cut
+     * while pp_create_hdr() reported success */
+    printf("Running test: pp_create_hdr rejects a TLV that cannot fit...");
+    {
+        uint32_t value_len;
+        static uint8_t alpn[65535];
+        for (value_len = 65533; value_len <= 65535; value_len++)
+        {
+            pp_info_t pp_info = { 0 };
+            uint16_t pp_hdr_len = 0;
+            int32_t error = ERR_NULL;
+            uint8_t *pp_hdr;
+            pp_info.address_family = ADDR_FAMILY_INET;
+            pp_info.transport_protocol = TRANSPORT_PROTOCOL_STREAM;
+            strcpy(pp_info.src_addr, "1.2.3.4");
+            strcpy(pp_info.dst_addr, "5.6.7.8");
+            if (!pp_info_add_alpn(&pp_info, (uint16_t) value_len, alpn))
+            {
+                printf("FAILED\n");
+                pp_info_clear(&pp_info);
+                return EXIT_FAILURE;
+            }
+            pp_hdr = pp_create_hdr(2, &pp_info, &pp_hdr_len, &error);
+            pp_info_clear(&pp_info);
+            if (pp_hdr || error != -ERR_PP2_LENGTH)
+            {
+                printf("FAILED\n");
+                free(pp_hdr);
+                return EXIT_FAILURE;
+            }
+        }
+    }
+    printf("PASSED\n");
+
+    /* N1: v1 lines the specification does not allow */
+    printf("Running test: v1 parser strictness...");
+    {
+        static const struct { const char *line; int32_t rc; } cases[] = {
+            { "PROXY TCP4 1.1.1.1 2.2.2.2 0 443\r\n", 34 },
+            { "PROXY TCP4 1.1.1.1 2.2.2.2 \t80 \n443\r\n", -ERR_PP1_SRC_PORT },
+            { "PROXY TCP4 1.1.1.1 2.2.2.2 -0 7\r\n", -ERR_PP1_SRC_PORT },
+            { "PROXY TCP4 1.1.1.1 2.2.2.2 80 \v+7\r\n", -ERR_PP1_DST_PORT },
+            { "PROXY TCP4 1.1.1.1 2.2.2.2 00080 443\r\n", -ERR_PP1_SRC_PORT },
+            { "PROXY UNKNOWNjunk more junk\r\n", -ERR_PP1_TRANSPORT_FAMILY },
+            { "PROXY TCP4 1.1.1.1 2.2.2.2 \r\n80 443\r\nGET / HTTP/1.1\r\n", -ERR_PP1_SRC_PORT },
+        };
+        size_t k;
+        for (k = 0; k < NUM_ELEMS(cases); k++)
+        {
+            pp_info_t pp_info = { 0 };
+            int32_t rc = pp_parse_hdr((const uint8_t*) cases[k].line, (uint32_t) strlen(cases[k].line), &pp_info);
+            pp_info_clear(&pp_info);
+            if (rc != cases[k].rc)
+            {
+                printf("FAILED\n");
+                return EXIT_FAILURE;
+            }
+        }
+    }
+    printf("PASSED\n");
+
+    /* N2: duplicate single-instance TLVs, trailing bytes, US-ASCII content,
+     * unknown SSL sub-types and the family of a LOCAL header */
+    printf("Running test: v2 parser strictness...");
+    {
+        static const struct { uint8_t ver_cmd; uint8_t fam; const char *body; uint16_t body_len; int32_t rc; } cases[] = {
+            { 0x21, 0x00, "\x20\x00\x17\x07\x00\x00\x00\x00\x21\x00\x07TLSv1.3\x22\x00\x05" "admin" "\x20\x00\x05\x00\x00\x00\x00\x01", 34, -ERR_PP2_TYPE_SSL },
+            { 0x21, 0x00, "\x02\x00\x01" "a" "\x02\x00\x01" "b", 8, -ERR_PP2_TLV_LENGTH },
+            { 0x21, 0x00, "\x05\x00\x01" "a" "\x05\x00\x01" "b", 8, -ERR_PP2_TYPE_UNIQUE_ID },
+            { 0x21, 0x00, "\xaa\xbb", 2, -ERR_PP2_TLV_LENGTH },
+            { 0x21, 0x00, "\x30\x00\x09ns1\0\r\nevil", 12, -ERR_PP2_TLV_LENGTH },
+            { 0x21, 0x00, "\x20\x00\x09\x00\x00\x00\x00\x01\x29\x00\x01x", 12, 28 },
+            { 0x20, 0x50, "junk", 4, 20 },
+            { 0x20, 0x0f, "", 0, 16 },
+        };
+        size_t k;
+        for (k = 0; k < NUM_ELEMS(cases); k++)
+        {
+            pp_info_t pp_info = { 0 };
+            int32_t rc = parse_v2(cases[k].ver_cmd, cases[k].fam, cases[k].body, cases[k].body_len, &pp_info);
+            pp_info_clear(&pp_info);
+            if (rc != cases[k].rc)
+            {
+                printf("FAILED\n");
+                return EXIT_FAILURE;
+            }
+        }
+    }
+    printf("PASSED\n");
+
+    /* F3: every TLV value is NUL terminated, not only the US-ASCII ones */
+    printf("Running test: TLV values are NUL terminated...");
+    {
+        pp_info_t pp_info = { 0 };
+        uint16_t length = 0;
+        const uint8_t *authority;
+        int32_t rc = parse_v2(0x20, 0x00, "\x02\x00\x0b" "example.com", 14, &pp_info);
+        authority = pp_info_get_authority(&pp_info, &length);
+        if (rc != 30 || !authority || length != 11 || authority[length] != '\0')
+        {
+            printf("FAILED\n");
+            pp_info_clear(&pp_info);
+            return EXIT_FAILURE;
+        }
+        pp_info_clear(&pp_info);
+    }
+    printf("PASSED\n");
+
+    /* N3: the creator must not emit what its own parser rejects */
+    printf("Running test: pp_info_add_* refuse what the parser rejects...");
+    {
+        pp_info_t pp_info = { 0 };
+        uint8_t rc_aws = pp_info_add_aws_vpce_id(&pp_info, "");
+        uint8_t rc_netns = pp_info_add_netns(&pp_info, "ns\n1");
+        uint8_t rc_ssl;
+        pp_info.pp2_info.pp2_ssl_info.ssl = 1;
+        rc_ssl = pp_info_add_ssl(&pp_info, NULL, "c", NULL, NULL, NULL, NULL, NULL, 0, NULL, 0);
+        pp_info_clear(&pp_info);
+        if (rc_aws || rc_netns || rc_ssl)
+        {
+            printf("FAILED\n");
+            return EXIT_FAILURE;
+        }
+    }
+    printf("PASSED\n");
+
+    printf("Running test: v2 create honours local with an address family...");
+    {
+        pp_info_t pp_info = { 0 };
+        pp_info_t pp_info_out = { 0 };
+        uint16_t pp_hdr_len = 0;
+        int32_t error = ERR_NULL;
+        int32_t rc;
+        uint8_t *pp_hdr;
+        pp_info.pp2_info.local = 1;
+        pp_info.address_family = ADDR_FAMILY_INET;
+        pp_info.transport_protocol = TRANSPORT_PROTOCOL_STREAM;
+        strcpy(pp_info.src_addr, "10.0.0.1");
+        strcpy(pp_info.dst_addr, "10.0.0.2");
+        pp_hdr = pp_create_hdr(2, &pp_info, &pp_hdr_len, &error);
+        if (!pp_hdr || pp_hdr[12] != 0x20)
+        {
+            printf("FAILED\n");
+            free(pp_hdr);
+            return EXIT_FAILURE;
+        }
+        rc = pp_parse_hdr(pp_hdr, pp_hdr_len, &pp_info_out);
+        free(pp_hdr);
+        if (rc != pp_hdr_len || !pp_info_equal(&pp_info, &pp_info_out))
+        {
+            printf("FAILED\n");
+            pp_info_clear(&pp_info_out);
+            return EXIT_FAILURE;
+        }
+        pp_info_clear(&pp_info_out);
+    }
+    printf("PASSED\n");
+
+    /* N4: a parsed pp_info_t used to lose the SSL TLV and repeat the old
+     * CRC32C when the header for the next hop was created from it */
+    printf("Running test: v2 create the next hop's header from a parsed pp_info...");
+    {
+        pp_info_t hop1 = { 0 };
+        pp_info_t hop2 = { 0 };
+        pp_info_t hop3 = { 0 };
+        uint16_t len1 = 0, len2 = 0, cn_len = 0;
+        int32_t error = ERR_NULL;
+        int32_t rc;
+        uint8_t *hdr1, *hdr2;
+        const uint8_t *cn;
+        hop1.address_family = ADDR_FAMILY_INET;
+        hop1.transport_protocol = TRANSPORT_PROTOCOL_STREAM;
+        strcpy(hop1.src_addr, "10.0.0.1");
+        strcpy(hop1.dst_addr, "10.0.0.2");
+        hop1.pp2_info.crc32c = 1;
+        hop1.pp2_info.pp2_ssl_info.ssl = 1;
+        hop1.pp2_info.pp2_ssl_info.cert_in_connection = 1;
+        hop1.pp2_info.pp2_ssl_info.cert_verified = 1;
+        if (!pp_info_add_ssl(&hop1, "TLSv1.3", NULL, NULL, NULL, NULL, NULL, (const uint8_t*) "admin", 5, NULL, 0))
+        {
+            printf("FAILED\n");
+            pp_info_clear(&hop1);
+            return EXIT_FAILURE;
+        }
+        hdr1 = pp_create_hdr(2, &hop1, &len1, &error);
+        rc = hdr1 ? pp_parse_hdr(hdr1, len1, &hop2) : 0;
+        free(hdr1);
+        hdr2 = rc > 0 ? pp_create_hdr(2, &hop2, &len2, &error) : NULL;
+        rc = hdr2 ? pp_parse_hdr(hdr2, len2, &hop3) : 0;
+        free(hdr2);
+        cn = pp_info_get_ssl_cn(&hop3, &cn_len);
+        if (rc <= 0 || !pp_info_equal(&hop1, &hop3) || !cn || cn_len != 5 || memcmp(cn, "admin", 5))
+        {
+            printf("FAILED\n");
+            pp_info_clear(&hop1);
+            pp_info_clear(&hop2);
+            pp_info_clear(&hop3);
+            return EXIT_FAILURE;
+        }
+        pp_info_clear(&hop1);
+        pp_info_clear(&hop2);
+        pp_info_clear(&hop3);
     }
     printf("PASSED\n");
 

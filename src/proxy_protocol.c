@@ -180,7 +180,7 @@ static const char *errors[] = {
     "v2 PROXY protocol header: invalid IPv4 dst IP",
     "v2 PROXY protocol header: invalid IPv6 src IP",
     "v2 PROXY protocol header: invalid IPv6 dst IP",
-    "v2 PROXY protocol header: invalid TLV vector's length",
+    "v2 PROXY protocol header: invalid TLV vector",
     "v2 PROXY protocol header: invalid PP2_TYPE_CRC32C",
     "v2 PROXY protocol header: invalid PP2_TYPE_SSL",
     "v2 PROXY protocol header: invalid PP2_TYPE_UNIQUE_ID",
@@ -208,11 +208,25 @@ const char *pp_strerror(int32_t error)
     return errors[-error];
 }
 
+/* value holds at most 5 chars (the caller's limit), so port cannot overflow */
 static uint8_t parse_port(const char *value, uint16_t *usport)
 {
-    char *endptr = NULL;
-    uint64_t port = strtoul(value, &endptr, 10);
-    if (endptr == value || *endptr != '\0' || *value == '+' || port > UINT16_MAX)
+    uint32_t port = 0;
+    const char *p = value;
+    /* Digits only: no sign, no white space, no leading zero except "0" itself */
+    if (*p == '\0' || (*p == '0' && p[1] != '\0'))
+    {
+        return 0;
+    }
+    for (; *p; p++)
+    {
+        if (*p < '0' || *p > '9')
+        {
+            return 0;
+        }
+        port = port * 10 + (uint32_t)(*p - '0');
+    }
+    if (port > UINT16_MAX)
     {
         return 0;
     }
@@ -220,33 +234,43 @@ static uint8_t parse_port(const char *value, uint16_t *usport)
     return 1;
 }
 
-static pp2_tlv_t *tlv_new(uint8_t type, uint16_t alloc_length, uint16_t value_length, const void *value)
+/* US-ASCII values must be printable: no NUL or control byte, so strlen() equals the length */
+static uint8_t is_usascii(const void *value, size_t length)
+{
+    const uint8_t *p = value;
+    size_t i;
+    for (i = 0; i < length; i++)
+    {
+        if (p[i] < 0x20 || p[i] > 0x7e)
+        {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static pp2_tlv_t *tlv_new(uint8_t type, uint16_t length, const void *value)
 {
     pp2_tlv_t *tlv;
-    /* value_length is the on-wire TLV length; alloc_length may be larger so the
-     * caller can reserve extra bytes (US-ASCII TLVs add one for a trailing NUL
-     * that is not part of the value and must not be counted in the length field).
-     * Never store/copy more than what was allocated */
-    if (value_length > alloc_length)
-    {
-        value_length = alloc_length;
-    }
-    if (value == NULL && value_length > 0)
+    if (value == NULL && length > 0)
     {
         return NULL;
     }
-    tlv = malloc(sizeof_pp2_tlv_t + alloc_length);
+    /* One byte more for a NUL behind every value, so any getter result is a C
+     * string; the length field does not count it */
+    tlv = malloc((size_t) sizeof_pp2_tlv_t + length + 1);
     if (!tlv)
     {
         return NULL;
     }
     tlv->type = type;
-    tlv->length_hi = value_length >> 8;
-    tlv->length_lo = value_length & 0x00ff;
-    if (value_length > 0)
+    tlv->length_hi = length >> 8;
+    tlv->length_lo = length & 0x00ff;
+    if (length > 0)
     {
-        memcpy(tlv->value, value, value_length);
+        memcpy(tlv->value, value, length);
     }
+    tlv->value[length] = '\0';
     return tlv;
 }
 
@@ -282,7 +306,7 @@ static uint8_t tlv_array_append_tlv(tlv_array_t *tlv_array, pp2_tlv_t *tlv)
 
 static uint8_t tlv_array_append_tlv_new(tlv_array_t *tlv_array, uint8_t type, uint16_t length, const void *value)
 {
-    pp2_tlv_t *tlv = tlv_new(type, length, length, value);
+    pp2_tlv_t *tlv = tlv_new(type, length, value);
     if (!tlv)
     {
         return 0;
@@ -292,28 +316,6 @@ static uint8_t tlv_array_append_tlv_new(tlv_array_t *tlv_array, uint8_t type, ui
         free(tlv);
         return 0;
     }
-    return 1;
-}
-
-static uint8_t tlv_array_append_tlv_new_usascii(tlv_array_t *tlv_array, uint8_t type, uint16_t length, const void *value)
-{
-    pp2_tlv_t *tlv;
-    if (length == UINT16_MAX)
-    {
-        return 0;
-    }
-    /* Allocate length + 1 for the trailing NUL but the on-wire TLV length stays length */
-    tlv = tlv_new(type, length + 1, length, value);
-    if (!tlv)
-    {
-        return 0;
-    }
-    if (!tlv_array_append_tlv(tlv_array, tlv))
-    {
-        free(tlv);
-        return 0;
-    }
-    tlv->value[length] = '\0';
     return 1;
 }
 
@@ -366,6 +368,14 @@ uint8_t pp_info_add_ssl(pp_info_t *pp_info, const char *version, const char *cip
     uint8_t rc;
 
     if (pp2_ssl_info->cert_verified && !(client & (PP2_CLIENT_CERT_CONN | PP2_CLIENT_CERT_SESS)))
+    {
+        return 0;
+    }
+    /* The parser requires a version when the SSL flag is set, and US-ASCII values */
+    if ((pp2_ssl_info->ssl && !version_value_len)
+        || !is_usascii(version, version_value_len) || !is_usascii(cipher, cipher_value_len)
+        || !is_usascii(sig_alg, sig_alg_value_len) || !is_usascii(key_alg, key_alg_value_len)
+        || !is_usascii(group, group_value_len) || !is_usascii(sig_scheme, sig_scheme_value_len))
     {
         return 0;
     }
@@ -436,7 +446,7 @@ uint8_t pp_info_add_netns(pp_info_t *pp_info, const char *netns)
         return 0;
     }
     netns_len = strlen(netns);
-    if (netns_len > UINT16_MAX)
+    if (netns_len > UINT16_MAX || !is_usascii(netns, netns_len))
     {
         return 0;
     }
@@ -454,7 +464,8 @@ uint8_t pp_info_add_aws_vpce_id(pp_info_t *pp_info, const char *vpce_id)
         return 0;
     }
     vpce_id_len = strlen(vpce_id);
-    if (vpce_id_len > UINT16_MAX - sizeof_pp2_tlv_aws_t)
+    /* The parser rejects an empty ID */
+    if (!vpce_id_len || vpce_id_len > UINT16_MAX - sizeof_pp2_tlv_aws_t || !is_usascii(vpce_id, vpce_id_len))
     {
         return 0;
     }
@@ -710,6 +721,15 @@ static uint32_t crc32c(const uint8_t* buf, uint32_t len)
     return crc32c_continue(0xffffffff, buf, len) ^ 0xffffffff;
 }
 
+/* A parsed pp_info_t also holds the CRC32C and every SSL sub-TLV as entries of
+ * their own. They are not emitted: the creator writes a new CRC32C, and the
+ * sub-TLVs travel inside the stored PP2_TYPE_SSL entry */
+static uint8_t tlv_emitted(const pp2_tlv_t *tlv)
+{
+    return tlv->type != PP2_TYPE_CRC32C
+        && (tlv->type < PP2_SUBTYPE_SSL_VERSION || tlv->type > PP2_SUBTYPE_SSL_CLIENT_CERT);
+}
+
 static uint8_t *pp2_create_hdr(const pp_info_t *pp_info, uint16_t *pp2_hdr_len, int32_t *error)
 {
     proxy_hdr_v2_t proxy_hdr_v2 = { { 0 }, '\x21', 0, 0 };
@@ -722,10 +742,13 @@ static uint8_t *pp2_create_hdr(const pp_info_t *pp_info, uint16_t *pp2_hdr_len, 
     uint8_t *pp2_hdr;
 
     memcpy(proxy_hdr_v2.sig, PP2_SIG, sizeof(proxy_hdr_v2.sig));
+    if (pp_info->pp2_info.local)
+    {
+        proxy_hdr_v2.ver_cmd = '\x20';
+    }
     if (pp_info->address_family == ADDR_FAMILY_UNSPEC)
     {
         proxy_addr_len = 0;
-        proxy_hdr_v2.ver_cmd = '\x20';
         if (!pp_info->pp2_info.local)
         {
             *error = -ERR_PP2_CMD;
@@ -791,8 +814,17 @@ static uint8_t *pp2_create_hdr(const pp_info_t *pp_info, uint16_t *pp2_hdr_len, 
     padding_applied = 0;
     for (i = 0; i < tlv_array->len; i++)
     {
-        uint16_t tlv_len = sizeof_pp2_tlv_t + (tlv_array->tlvs[i]->length_hi << 8 | tlv_array->tlvs[i]->length_lo);
-        len += tlv_len;
+        if (!tlv_emitted(tlv_array->tlvs[i]))
+        {
+            continue;
+        }
+        /* 32-bit sum checked per TLV: a uint16_t wraps for a value of 65533+ bytes and the total wraps after 2^32 */
+        len += (uint32_t) sizeof_pp2_tlv_t + (uint32_t) (tlv_array->tlvs[i]->length_hi << 8 | tlv_array->tlvs[i]->length_lo);
+        if (len > UINT16_MAX)
+        {
+            *error = -ERR_PP2_LENGTH;
+            return NULL;
+        }
     }
     if (pp_info->pp2_info.crc32c)
     {
@@ -858,6 +890,10 @@ static uint8_t *pp2_create_hdr(const pp_info_t *pp_info, uint16_t *pp2_hdr_len, 
     for (i = 0; i < tlv_array->len; i++)
     {
         uint16_t tlv_len = sizeof_pp2_tlv_t + (tlv_array->tlvs[i]->length_hi << 8 | tlv_array->tlvs[i]->length_lo);
+        if (!tlv_emitted(tlv_array->tlvs[i]))
+        {
+            continue;
+        }
         memcpy(pp2_hdr + index, tlv_array->tlvs[i], tlv_len);
         index += tlv_len;
     }
@@ -1050,6 +1086,7 @@ static int32_t pp2_parse_hdr(const uint8_t *buffer, uint32_t buffer_length, pp_i
     uint8_t cmd, fam;
     uint16_t len = 0, tlv_vectors_len = 0;
     const proxy_addr_t *addr = NULL;
+    uint8_t seen[256] = { 0 }; /* single-instance TLV types met so far */
 
     /* The next byte (the 13th one) is the protocol version and command */
     /* The highest four bits contains the version. Only \x2 is accepted */
@@ -1076,6 +1113,13 @@ static int32_t pp2_parse_hdr(const uint8_t *buffer, uint32_t buffer_length, pp_i
         return -ERR_PP2_CMD;
     }
 
+    /* The 15th and 16th bytes is the address length in bytes in network byte order */
+    len = ntohs(proxy_hdr_v2->len);
+    if (buffer_length < sizeof(proxy_hdr_v2_t) + len)
+    {
+        return -ERR_PP2_LENGTH;
+    }
+
     /* The 14th byte contains the transport protocol and address family */
     /* The highest 4 bits contain the address family */
     pp_info->address_family = proxy_hdr_v2->fam >> 4;
@@ -1095,6 +1139,12 @@ static int32_t pp2_parse_hdr(const uint8_t *buffer, uint32_t buffer_length, pp_i
     {
         fam = AF_UNIX;
     }
+    else if (pp_info->pp2_info.local)
+    {
+        /* LOCAL ignores the family: skip the block, whose layout is unknown */
+        pp_info->address_family = ADDR_FAMILY_UNSPEC;
+        return sizeof(proxy_hdr_v2_t) + len;
+    }
     else
     {
         return -ERR_PP2_ADDR_FAMILY;
@@ -1103,15 +1153,11 @@ static int32_t pp2_parse_hdr(const uint8_t *buffer, uint32_t buffer_length, pp_i
     pp_info->transport_protocol = proxy_hdr_v2->fam & 0x0f;
     if (pp_info->transport_protocol > TRANSPORT_PROTOCOL_DGRAM)
     {
-        return -ERR_PP2_TRANSPORT_PROTOCOL;
-    }
-
-
-    /* The 15th and 16th bytes is the address length in bytes in network byte order */
-    len = ntohs(proxy_hdr_v2->len);
-    if (buffer_length < sizeof(proxy_hdr_v2_t) + len)
-    {
-        return -ERR_PP2_LENGTH;
+        if (!pp_info->pp2_info.local)
+        {
+            return -ERR_PP2_TRANSPORT_PROTOCOL;
+        }
+        pp_info->transport_protocol = TRANSPORT_PROTOCOL_UNSPEC;
     }
 
     /*
@@ -1187,10 +1233,15 @@ static int32_t pp2_parse_hdr(const uint8_t *buffer, uint32_t buffer_length, pp_i
             return -ERR_PP2_TLV_LENGTH;
         }
 
+        /* A second TLV of a single-instance type is ambiguous: the getters return the first */
         switch (pp2_tlv->type)
         {
         case PP2_TYPE_ALPN:      /* Byte sequence */
         case PP2_TYPE_AUTHORITY: /* UTF8 */
+            if (seen[pp2_tlv->type]++)
+            {
+                return -ERR_PP2_TLV_LENGTH;
+            }
             if (!tlv_array_append_tlv_new(&pp_info->pp2_info.tlv_array, pp2_tlv->type, pp2_tlv_len, pp2_tlv->value))
             {
                 return -ERR_HEAP_ALLOC;
@@ -1202,7 +1253,8 @@ static int32_t pp2_parse_hdr(const uint8_t *buffer, uint32_t buffer_length, pp_i
             const uint8_t zeros[4] = {0, 0, 0, 0};
             uint32_t total_hdr_len, offset_to_chksum_value, after_chksum_offset;
 
-            if (pp2_tlv_len != sizeof(uint32_t))
+            /* One checksum per header: every extra one would cost another pass over the whole header */
+            if (pp2_tlv_len != sizeof(uint32_t) || pp_info->pp2_info.crc32c)
             {
                 return -ERR_PP2_TYPE_CRC32C;
             }
@@ -1240,7 +1292,7 @@ static int32_t pp2_parse_hdr(const uint8_t *buffer, uint32_t buffer_length, pp_i
         case PP2_TYPE_NOOP:
             break;
         case PP2_TYPE_UNIQUE_ID: /* Byte sequence */
-            if (pp2_tlv_len > 128)
+            if (pp2_tlv_len > 128 || seen[pp2_tlv->type]++)
             {
                 return -ERR_PP2_TYPE_UNIQUE_ID;
             }
@@ -1255,9 +1307,15 @@ static int32_t pp2_parse_hdr(const uint8_t *buffer, uint32_t buffer_length, pp_i
             uint16_t pp2_tlvs_ssl_len = 0, pp2_sub_tlv_offset = 0;
             uint8_t tlv_ssl_version_found = 0;
 
-            if (pp2_tlv_len < sizeof(((pp2_tlv_ssl_t*)0)->client) + sizeof(((pp2_tlv_ssl_t*)0)->verify))
+            if (pp2_tlv_len < sizeof(((pp2_tlv_ssl_t*)0)->client) + sizeof(((pp2_tlv_ssl_t*)0)->verify)
+                || seen[pp2_tlv->type]++)
             {
                 return -ERR_PP2_TYPE_SSL;
+            }
+            /* Kept whole as well, so pp_create_hdr() can forward it to the next hop */
+            if (!tlv_array_append_tlv_new(&pp_info->pp2_info.tlv_array, pp2_tlv->type, pp2_tlv_len, pp2_tlv->value))
+            {
+                return -ERR_HEAP_ALLOC;
             }
 
             pp2_tlv_ssl = (const pp2_tlv_ssl_t*) pp2_tlv->value;
@@ -1291,7 +1349,11 @@ static int32_t pp2_parse_hdr(const uint8_t *buffer, uint32_t buffer_length, pp_i
                 case PP2_SUBTYPE_SSL_KEY_ALG: /* US-ASCII */
                 case PP2_SUBTYPE_SSL_GROUP:   /* US-ASCII */
                 case PP2_SUBTYPE_SSL_SIG_SCHEME: /* US-ASCII */
-                    if (!tlv_array_append_tlv_new_usascii(&pp_info->pp2_info.tlv_array, pp2_sub_tlv_ssl->type, pp2_sub_tlv_ssl_len, pp2_sub_tlv_ssl->value))
+                    if (!is_usascii(pp2_sub_tlv_ssl->value, pp2_sub_tlv_ssl_len))
+                    {
+                        return -ERR_PP2_TYPE_SSL;
+                    }
+                    if (!tlv_array_append_tlv_new(&pp_info->pp2_info.tlv_array, pp2_sub_tlv_ssl->type, pp2_sub_tlv_ssl_len, pp2_sub_tlv_ssl->value))
                     {
                         return -ERR_HEAP_ALLOC;
                     }
@@ -1304,7 +1366,8 @@ static int32_t pp2_parse_hdr(const uint8_t *buffer, uint32_t buffer_length, pp_i
                     }
                     break;
                 default:
-                    return -ERR_PP2_TYPE_SSL;
+                    /* Unknown sub-types are skipped, like unknown TLVs */
+                    break;
                 }
 
                 pp2_sub_tlv_offset += sizeof_pp2_tlv_t + pp2_sub_tlv_ssl_len;
@@ -1316,7 +1379,11 @@ static int32_t pp2_parse_hdr(const uint8_t *buffer, uint32_t buffer_length, pp_i
             break;
         }
         case PP2_TYPE_NETNS: /* US-ASCII */
-            if (!tlv_array_append_tlv_new_usascii(&pp_info->pp2_info.tlv_array, pp2_tlv->type, pp2_tlv_len, pp2_tlv->value))
+            if (seen[pp2_tlv->type]++ || !is_usascii(pp2_tlv->value, pp2_tlv_len))
+            {
+                return -ERR_PP2_TLV_LENGTH;
+            }
+            if (!tlv_array_append_tlv_new(&pp_info->pp2_info.tlv_array, pp2_tlv->type, pp2_tlv_len, pp2_tlv->value))
             {
                 return -ERR_HEAP_ALLOC;
             }
@@ -1333,7 +1400,11 @@ static int32_t pp2_parse_hdr(const uint8_t *buffer, uint32_t buffer_length, pp_i
             if (pp2_tlv_aws->type == PP2_SUBTYPE_AWS_VPCE_ID) /* US-ASCII */
             {
                 /* Example: \x1vpce-08d2bf15fac5001c9 */
-                if (!tlv_array_append_tlv_new_usascii(&pp_info->pp2_info.tlv_array, pp2_tlv->type, pp2_tlv_len, pp2_tlv->value))
+                if (!is_usascii(pp2_tlv_aws->value, pp2_tlv_len - 1U))
+                {
+                    return -ERR_PP2_TYPE_AWS;
+                }
+                if (!tlv_array_append_tlv_new(&pp_info->pp2_info.tlv_array, pp2_tlv->type, pp2_tlv_len, pp2_tlv->value))
                 {
                     return -ERR_HEAP_ALLOC;
                 }
@@ -1365,6 +1436,11 @@ static int32_t pp2_parse_hdr(const uint8_t *buffer, uint32_t buffer_length, pp_i
         /* Lossless: the check above guarantees pp2_tlv_offset <= tlv_vectors_len */
         tlv_vectors_len -= (uint16_t) pp2_tlv_offset;
     }
+    /* One or two bytes left cannot be a TLV: the header must end at a TLV boundary */
+    if (tlv_vectors_len)
+    {
+        return -ERR_PP2_TLV_LENGTH;
+    }
 
     return sizeof(proxy_hdr_v2_t) + len;
 }
@@ -1395,6 +1471,8 @@ static int32_t pp1_parse_hdr(const uint8_t *buffer, uint32_t buffer_length, pp_i
     }
     block_end += strlen(CRLF);
     pp1_hdr_len = (int32_t)(block_end - block);
+    /* Cut at the first CRLF: no field may be taken from the bytes behind it */
+    *block_end = '\0';
 
     /* PROXY */
     if (memcmp(block, "PROXY", 5))
@@ -1437,7 +1515,7 @@ static int32_t pp1_parse_hdr(const uint8_t *buffer, uint32_t buffer_length, pp_i
         pp_info->transport_protocol = TRANSPORT_PROTOCOL_STREAM;
         ptr += 4;
     }
-    else if (!memcmp(ptr, "UNKNOWN", 7))
+    else if (!memcmp(ptr, "UNKNOWN ", 8))
     {
         /* The receiver must ignore anything presented before the CRLF is found */
         pp_info->address_family = ADDR_FAMILY_UNSPEC;
