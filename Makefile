@@ -16,7 +16,10 @@
 # along with this program.  If not, see <https://www.gnu.org/licenses/>.
 #
 
-CFLAGS := -Wall -Wextra -Wshadow -fshort-enums -fpic
+# CFLAGS, CPPFLAGS and LDFLAGS given by the user or a build system are
+# honoured, the flags the library needs are always added
+CFLAGS ?= -O2
+ALL_CFLAGS = -Wall -Wextra -Wshadow -fshort-enums -fpic $(CPPFLAGS) $(CFLAGS)
 # BSD make does not predefine RM
 RM = rm -f
 
@@ -29,28 +32,28 @@ build: libs/libproxyprotocol.so
 
 libs/libproxyprotocol.so: src/proxy_protocol.o
 	mkdir -p libs
-	$(CC) -shared -o $@ src/proxy_protocol.o
+	$(CC) $(LDFLAGS) -shared -o $@ src/proxy_protocol.o
 
 src/proxy_protocol.o: src/proxy_protocol.c src/proxy_protocol.h
-	$(CC) ${CFLAGS} -c -o $@ src/proxy_protocol.c
+	$(CC) $(ALL_CFLAGS) -c -o $@ src/proxy_protocol.c
 
 tests: tests/test_libproxyprotocol
 	LD_LIBRARY_PATH=libs/ tests/test_libproxyprotocol
 
 tests/test_libproxyprotocol: tests/test.o libs/libproxyprotocol.so
-	$(CC) -Llibs/ ${CFLAGS} -o $@ tests/test.o -lproxyprotocol
+	$(CC) -Llibs/ $(ALL_CFLAGS) -o $@ tests/test.o -lproxyprotocol
 
 tests/test.o: tests/test.c src/proxy_protocol.h
-	$(CC) ${CFLAGS} -c -o $@ tests/test.c
+	$(CC) $(ALL_CFLAGS) -c -o $@ tests/test.c
 
 example: examples/client_server
 	LD_LIBRARY_PATH=libs/ examples/client_server
 
 examples/client_server: examples/client_server.o libs/libproxyprotocol.so
-	$(CC) -Llibs/ ${CFLAGS} -o $@ examples/client_server.o -lproxyprotocol
+	$(CC) -Llibs/ $(ALL_CFLAGS) -o $@ examples/client_server.o -lproxyprotocol
 
 examples/client_server.o: examples/client_server.c src/proxy_protocol.h
-	$(CC) ${CFLAGS} -c -o $@ examples/client_server.c
+	$(CC) $(ALL_CFLAGS) -c -o $@ examples/client_server.c
 
 clean:
 	$(RM) src/*.o libs/libproxyprotocol.so
