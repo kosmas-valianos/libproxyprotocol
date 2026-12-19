@@ -21,6 +21,11 @@
 
 #include <stdint.h>
 
+/* Version of the library. The major version is increased whenever the ABI changes in an incompatible way */
+#define PP_VERSION_MAJOR 1
+#define PP_VERSION_MINOR 3
+#define PP_VERSION_PATCH 4
+
 enum
 {
     ERR_NULL,

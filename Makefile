@@ -21,9 +21,11 @@
 CFLAGS ?= -O2
 ALL_CFLAGS = -Wall -Wextra -Wshadow -fshort-enums -fpic $(CPPFLAGS) $(CFLAGS)
 
-# Increase SOVERSION whenever the ABI changes in an incompatible way
-VERSION = 1.3.4
-SOVERSION = 1
+# The version is taken from src/proxy_protocol.h, the major version is
+# the SOVERSION and has to be increased whenever the ABI changes in an
+# incompatible way
+VERSION != awk '/^\#define PP_VERSION_(MAJOR|MINOR|PATCH) /{ v = v s $$3; s = "." } END { print v }' src/proxy_protocol.h
+SOVERSION != awk '/^\#define PP_VERSION_MAJOR /{ print $$3 }' src/proxy_protocol.h
 LIB = libproxyprotocol.so
 SONAME = $(LIB).$(SOVERSION)
 REALNAME = $(LIB).$(VERSION)
