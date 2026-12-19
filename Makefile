@@ -27,11 +27,15 @@ SOVERSION = 1
 LIB = libproxyprotocol.so
 SONAME = $(LIB).$(SOVERSION)
 REALNAME = $(LIB).$(VERSION)
+
+PREFIX ?= /usr/local
+LIBDIR ?= $(PREFIX)/lib
+INCLUDEDIR ?= $(PREFIX)/include
 # BSD make does not predefine RM
 RM = rm -f
 
 # Without .PHONY the tests/ directory makes the tests target look up to date
-.PHONY: all build tests example clean
+.PHONY: all build tests example install clean
 
 all: build tests example
 
@@ -44,6 +48,13 @@ libs/$(REALNAME): src/proxy_protocol.o
 libs/$(LIB): libs/$(REALNAME)
 	ln -sf $(REALNAME) libs/$(SONAME)
 	ln -sf $(REALNAME) libs/$(LIB)
+
+install: build
+	mkdir -p $(DESTDIR)$(LIBDIR) $(DESTDIR)$(INCLUDEDIR)
+	cp libs/$(REALNAME) $(DESTDIR)$(LIBDIR)/
+	ln -sf $(REALNAME) $(DESTDIR)$(LIBDIR)/$(SONAME)
+	ln -sf $(REALNAME) $(DESTDIR)$(LIBDIR)/$(LIB)
+	cp src/proxy_protocol.h $(DESTDIR)$(INCLUDEDIR)/
 
 src/proxy_protocol.o: src/proxy_protocol.c src/proxy_protocol.h
 	$(CC) $(ALL_CFLAGS) -c -o $@ src/proxy_protocol.c
