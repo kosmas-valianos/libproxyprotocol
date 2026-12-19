@@ -20,6 +20,13 @@
 # honoured, the flags the library needs are always added
 CFLAGS ?= -O2
 ALL_CFLAGS = -Wall -Wextra -Wshadow -fshort-enums -fpic $(CPPFLAGS) $(CFLAGS)
+
+# Increase SOVERSION whenever the ABI changes in an incompatible way
+VERSION = 1.3.4
+SOVERSION = 1
+LIB = libproxyprotocol.so
+SONAME = $(LIB).$(SOVERSION)
+REALNAME = $(LIB).$(VERSION)
 # BSD make does not predefine RM
 RM = rm -f
 
@@ -28,11 +35,15 @@ RM = rm -f
 
 all: build tests example
 
-build: libs/libproxyprotocol.so
+build: libs/$(LIB)
 
-libs/libproxyprotocol.so: src/proxy_protocol.o
+libs/$(REALNAME): src/proxy_protocol.o
 	mkdir -p libs
-	$(CC) $(LDFLAGS) -shared -o $@ src/proxy_protocol.o
+	$(CC) $(LDFLAGS) -shared -Wl,-soname,$(SONAME) -o $@ src/proxy_protocol.o
+
+libs/$(LIB): libs/$(REALNAME)
+	ln -sf $(REALNAME) libs/$(SONAME)
+	ln -sf $(REALNAME) libs/$(LIB)
 
 src/proxy_protocol.o: src/proxy_protocol.c src/proxy_protocol.h
 	$(CC) $(ALL_CFLAGS) -c -o $@ src/proxy_protocol.c
@@ -56,6 +67,6 @@ examples/client_server.o: examples/client_server.c src/proxy_protocol.h
 	$(CC) $(ALL_CFLAGS) -c -o $@ examples/client_server.c
 
 clean:
-	$(RM) src/*.o libs/libproxyprotocol.so
+	$(RM) src/*.o libs/$(LIB) libs/$(SONAME) libs/$(REALNAME)
 	$(RM) tests/*.o tests/test_libproxyprotocol
 	$(RM) examples/*.o examples/client_server
